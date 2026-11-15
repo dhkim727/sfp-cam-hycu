@@ -1,0 +1,4 @@
+domain_path: /home/dhkim/work/sfp-cam-hycu/aurora_cam_z7015/sdk/platform_tx/zynqmp_pmufw/zynqmp_pmufw_bsp
+app_src_dir: /tools/Xilinx/2025.2/Vitis/data/embeddedsw/lib/sw_apps/zynqmp_pmufw
+template: zynqmp_pmufw
+lang: c

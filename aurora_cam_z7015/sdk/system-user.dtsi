@@ -1,0 +1,5 @@
+/ {
+    chosen {
+        bootargs = "earlycon root=LABEL=writable rootwait console=ttyPS0,115200 console=tty1 uio_pdrv_genirq.of_id=generic-uio cma=700M";
+    };
+};
