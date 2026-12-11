@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * zcu104_aurora_tx.dtso - ZCU104 Aurora TX 디자인(bd_zcu104_tx)의 PL 장치 DT overlay
+ *
+ * 전제 : Certified Ubuntu 22.04 (5.15 xilinx-zynqmp), zcu104_pl_mm2s_kernel_requirements.md 구성
+ *        PL 은 부팅 때 FSBL 이 구성한다 (PAC system.bit = zcu104_tx_wrapper.bit, fsbl.elf 는 같은 XSA).
+ *        이 overlay 는 비트스트림을 올리지 않고 장치 노드만 추가한다.
+ *
+ * 하드웨어 값 (bd_zcu104_tx/bd_zcu104_tx.tcl)
+ *   axi_dma_0     S_AXI_LITE 0xA000_0000 (64 KB), MM2S 만, Simple 모드 (SG 없음)
+ *                 Address Width 32, Buffer Length Register 24-bit, MM 64-bit, Stream 32-bit
+ *                 mm2s_introut -> irq_concat In0 -> pl_ps_irq0[0] = GIC SPI 89 (level-high)
+ *                 s_axi_lite_aclk, m_axi_mm2s_aclk = pl_clk0 (PL0_REF, clock id 71, 100 MHz)
+ *   axi_gpio_link S_AXI 0xA001_0000 (64 KB), ch1 = 링크 상태 (입력), ch2 = 링크 제어 (출력)
+ *
+ * 요구사항 문서 2.4 예제와 다른 점
+ *   1) xlnx,sg-length-width 0x1a -> 0x18 : IP 의 Buffer Length Register 가 24-bit 이다.
+ *      pl_mm2s 도 max_len=16777215 로 로드해야 1회 전송 한도가 IP 와 맞는다.
+ *   2) xlnx,datawidth 0x40 -> 0x20 : MM2S 스트림이 32-bit 이다.
+ *   3) pl-mm2s 노드의 reg 삭제 : 0xA001_0000 은 axi_gpio_link 이다. reg 가 있으면 드라이버가
+ *      전송마다 LENGTH/START 값을 GPIO 레지스터에 쓴다. 이 PL 에는 START 레지스터가 없다.
+ *   4) axi_gpio_link 를 generic-uio 장치로 추가 : ocam_aurora_tx 가 링크 상태 확인과 제어에 쓴다.
+ *      커널 인자 uio_pdrv_genirq.of_id=generic-uio 가 필요하다 (인터럽트 없음).
+ *
+ * 빌드 / 적용 / 제거 (보드에서)
+ *   dtc -@ -I dts -O dtb -o zcu104_aurora_tx.dtbo zcu104_aurora_tx.dtso
+ *   sudo mkdir /sys/kernel/config/device-tree/overlays/aurora_tx
+ *   sudo sh -c 'cat zcu104_aurora_tx.dtbo > /sys/kernel/config/device-tree/overlays/aurora_tx/dtbo'
+ *   sudo insmod pl_mm2s.ko buf_size=8388608 max_len=16777215
+ *   제거 : 앱 종료 -> sudo rmmod pl_mm2s -> sudo rmdir /sys/kernel/config/device-tree/overlays/aurora_tx
+ *
+ *   - 문서 예제 overlay (pl_mm2s) 가 적용돼 있으면 먼저 제거한다 (같은 주소의 노드가 겹친다).
+ *   - 적용 전 /sys/class/fpga_manager/fpga0/state 가 operating 인지 확인한다.
+ *     overlay 가 적용된 동안에는 fpgautil 로 PL 을 다시 구성하지 않는다.
+ *   - base dtb 에 __symbols__ 가 없으면 &amba -> &{/axi}, <&gic>, <&zynqmp_clk 71> 을
+ *     phandle 숫자로 바꾼다 (요구사항 문서 2.3.2).
+ *   - dtc 의 "dma-channel@a0000000: node has a unit name, but no reg" 경고는 무시해도 된다.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&amba {
+	#address-cells = <2>;	/* base /axi 와 같은 값 (2, 2). 다르면 reg 가 잘못 해석된다 */
+	#size-cells = <2>;
+
+	/* AXI DMA : MM2S 전용, Simple 모드. xilinx_dma 드라이버가 바인딩한다 */
+	axi_dma_0: dma@a0000000 {
+		compatible = "xlnx,axi-dma-1.00.a";
+		reg = <0x0 0xa0000000 0x0 0x10000>;
+		#dma-cells = <1>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 89 4>;				/* pl_ps_irq0[0], level-high */
+		clocks = <&zynqmp_clk 71>, <&zynqmp_clk 71>;	/* pl_clk0 */
+		clock-names = "s_axi_lite_aclk", "m_axi_mm2s_aclk";
+		xlnx,addrwidth = <0x20>;			/* c_addr_width 32 */
+		xlnx,sg-length-width = <0x18>;			/* c_sg_length_width 24 */
+
+		dma-channel@a0000000 {
+			compatible = "xlnx,axi-dma-mm2s-channel";
+			dma-channels = <0x1>;
+			interrupts = <0 89 4>;
+			xlnx,datawidth = <0x20>;		/* c_m_axis_mm2s_tdata_width 32 */
+			xlnx,device-id = <0x0>;
+		};
+	};
+
+	/* pl_mm2s 클라이언트 : /dev/pl_mm2s. PL 제어 레지스터가 없으므로 reg 없음 */
+	pl_mm2s: pl-mm2s {
+		compatible = "acme,pl-mm2s";		/* pl_mm2s.c 의 of_match_table 과 같아야 한다 */
+		dmas = <&axi_dma_0 0>;			/* 0 = MM2S (tx) */
+		dma-names = "tx";
+	};
+
+	/* axi_gpio_link : UIO (/dev/uioN, 이름 aurora_link). ch1 상태 0x00, ch2 제어 0x08 */
+	aurora_link: gpio@a0010000 {
+		compatible = "generic-uio";
+		reg = <0x0 0xa0010000 0x0 0x10000>;
+		linux,uio-name = "aurora_link";
+	};
+};
